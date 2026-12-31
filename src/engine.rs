@@ -1,9 +1,11 @@
 //! Capture runs independently of inference. Only text grows with session length.
 use crate::{
-    audio::{Audio, Meter, Microphone},
-    gigaam::GigaAm,
+    audio::{Audio, Meter, Microphone, RATE},
+    gigaam::{GigaAm, Live},
+    resample::Converter,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::{
     sync::{
         Arc,
@@ -32,6 +34,7 @@ struct Request {
     id: u64,
     cancel: Arc<AtomicBool>,
     packets: Receiver<Audio>,
+    pauses_only: bool,
     interrupted: Arc<AtomicBool>,
 }
 
@@ -84,23 +87,108 @@ fn split(samples: &mut Vec<f32>, rate: usize) -> Option<Audio> {
     })
 }
 
-fn process(request: &Request, model: &mut GigaAm) -> Result<Transcript> {
-    let mut result = Transcript::default();
-    for audio in &request.packets {
-        if request.cancel.load(Relaxed) {
-            break;
-        }
-        match model.transcribe(audio, &request.cancel) {
-            Ok(text) if !text.is_empty() => {
-                if !result.text.is_empty() {
-                    result.text.push(' ');
-                }
-                result.text.push_str(&text);
+fn append(transcript: &mut Transcript, part: Result<String>) {
+    match part {
+        Ok(text) if !text.is_empty() => {
+            if !transcript.text.is_empty() {
+                transcript.text.push(' ');
             }
-            Err(_) => result.incomplete = true,
-            _ => {}
+            transcript.text.push_str(&text);
         }
+        Err(_) => transcript.incomplete = true,
+        _ => {}
     }
+}
+
+struct Recording<'a> {
+    live: Live<'a>,
+    rate: usize,
+    converter: Converter,
+    pcm: Vec<f32>,
+    result: Transcript,
+}
+
+impl<'a> Recording<'a> {
+    fn new(model: &'a mut GigaAm, rate: usize) -> Result<Self> {
+        Ok(Self {
+            live: Live::new(model),
+            rate,
+            converter: Converter::new(rate)?,
+            pcm: Vec::with_capacity(25 * RATE),
+            result: Transcript::default(),
+        })
+    }
+    fn push(&mut self, samples: &[f32], cancel: &AtomicBool, revise: bool) -> Result<()> {
+        self.converter.push(samples, &mut self.pcm)?;
+        while let Some(block) = split(&mut self.pcm, RATE) {
+            append(&mut self.result, self.live.finish(&block.samples, cancel));
+        }
+        while revise && !cancel.load(Relaxed) {
+            let Some(cut) = self.live.revise(&self.pcm)? else {
+                break;
+            };
+            append(&mut self.result, self.live.finish(&self.pcm[..cut], cancel));
+            self.pcm.drain(..cut);
+        }
+        Ok(())
+    }
+    fn finish(mut self, cancel: &AtomicBool) -> Result<Transcript> {
+        self.converter.finish(&mut self.pcm)?;
+        if cancel.load(Relaxed) {
+            return Ok(Transcript::default());
+        }
+        append(&mut self.result, self.live.finish(&self.pcm, cancel));
+        Ok(if cancel.load(Relaxed) {
+            Transcript::default()
+        } else {
+            self.result
+        })
+    }
+}
+
+fn process(request: &Request, model: &mut GigaAm) -> Result<Transcript> {
+    let mut packets = request.packets.iter();
+    let first = packets.next();
+    let mut recording = first
+        .as_ref()
+        .map(|a| Recording::new(model, a.rate))
+        .transpose()?;
+    if request.pauses_only
+        && let Some(session) = &mut recording
+    {
+        session.live.limit_to_pauses();
+    }
+    for mut audio in first.into_iter().chain(packets) {
+        if request.cancel.load(Relaxed) {
+            return Ok(Transcript::default());
+        }
+        // Drain backlog before speculative work. Never wait for more sound
+        // when the device is closed and only the final result is needed.
+        let mut closed = false;
+        while audio.samples.len() < audio.rate * 2 {
+            match request.packets.try_recv() {
+                Ok(extra) => {
+                    ensure!(audio.rate == extra.rate, "Изменилась частота устройства");
+                    audio.samples.extend(extra.samples);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let session = recording.as_mut().unwrap();
+        ensure!(session.rate == audio.rate, "Изменилась частота устройства");
+        session.push(&audio.samples, &request.cancel, !closed)?;
+    }
+    if request.cancel.load(Relaxed) {
+        return Ok(Transcript::default());
+    }
+    let mut result = match recording {
+        Some(session) => session.finish(&request.cancel)?,
+        None => Transcript::default(),
+    };
     result.incomplete |= request.interrupted.load(Relaxed);
     if result.incomplete && result.text.is_empty() {
         anyhow::bail!("Запись прервана · текст не распознан");
@@ -120,7 +208,9 @@ fn worker(rx: Receiver<Job>, notify: Notify) {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if cached.is_none() {
+            crate::diagnostics::status("model loading");
             cached = Some(GigaAm::load());
+            crate::diagnostics::status("model load finished");
         }
         let Job::Record(request) = job else { continue };
         if request.cancel.load(Relaxed) {
@@ -129,7 +219,7 @@ fn worker(rx: Receiver<Job>, notify: Notify) {
         let result = match cached.take().unwrap() {
             Ok(mut model) => {
                 let result = process(&request, &mut model);
-                if result.is_ok() {
+                if result.as_ref().is_ok_and(|r| !r.incomplete) {
                     cached = Some(Ok(model));
                 }
                 result
@@ -150,11 +240,14 @@ impl Engine {
             .spawn(move || worker(rx, notify))?;
         Ok(Self { tx, notify })
     }
-    pub fn prepare(&self) {
-        let _ = self.tx.send(Job::Prepare);
-    }
 
     pub fn start(&self, id: u64) -> Result<Session> {
+        // Overlap a cold load with opening the microphone. An idle launch
+        // never reserves memory for the model or starts a Metal context.
+        let _ = self.tx.send(Job::Prepare);
+        let system = NSProcessInfo::processInfo();
+        let pauses_only = system.isLowPowerModeEnabled()
+            || system.thermalState() >= NSProcessInfoThermalState::Serious;
         let (stop, rx) = mpsc::channel();
         let meter = Arc::new(Meter::default());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -180,11 +273,13 @@ impl Engine {
                     }
                 };
                 let rate = mic.rate();
-                let mut samples = Vec::with_capacity(rate * 25);
-                let (feed, packets) = mpsc::sync_channel(2);
+                let mut samples = Vec::with_capacity(rate / 8);
+                // Bounded to roughly twenty seconds of normal input.
+                let (feed, packets) = mpsc::sync_channel(256);
                 let interrupted = Arc::new(AtomicBool::new(false));
                 if tx
                     .send(Job::Record(Request {
+                        pauses_only,
                         id,
                         packets,
                         cancel: cancel.clone(),
@@ -220,7 +315,11 @@ impl Engine {
                     } else if last_change.elapsed() > Duration::from_secs(3) {
                         break true;
                     }
-                    if let Some(block) = split(&mut samples, rate) {
+                    if samples.len() >= rate * 8 / 100 {
+                        let block = Audio {
+                            rate,
+                            samples: std::mem::replace(&mut samples, Vec::with_capacity(rate / 8)),
+                        };
                         match feed.try_send(block) {
                             Ok(()) => {}
                             Err(TrySendError::Disconnected(_)) => return,
@@ -252,9 +351,127 @@ impl Engine {
     }
 }
 
+/// Benchmark the real recognition path with a WAV instead of the microphone.
+/// Only the final transcript is returned. The destination and clipboard stay untouched.
+pub fn replay(model: &mut GigaAm, audio: Audio) -> Result<(String, Duration)> {
+    let (tx, packets) = mpsc::sync_channel(256);
+    let request = Request {
+        pauses_only: false,
+        id: 0,
+        cancel: Arc::new(false.into()),
+        packets,
+        interrupted: Arc::new(false.into()),
+    };
+    let producer = thread::spawn(move || {
+        let start = Instant::now();
+        let mut fed = 0;
+        for block in audio.samples.chunks(audio.rate * 8 / 100) {
+            fed += block.len();
+            let due = Duration::from_secs_f64(fed as f64 / audio.rate as f64);
+            thread::sleep(due.saturating_sub(start.elapsed()));
+            if tx
+                .send(Audio {
+                    rate: audio.rate,
+                    samples: block.to_vec(),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        Instant::now()
+    });
+    let result = process(&request, model);
+    // A failed recording must unblock a producer waiting on a full channel.
+    drop(request);
+    let stop = producer
+        .join()
+        .map_err(|_| anyhow::anyhow!("Прерван тест потока"))?;
+    let output = result?;
+    ensure!(
+        !output.incomplete,
+        "Тестовая запись распознана не полностью"
+    );
+    Ok((output.text, stop.elapsed()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires scripts/test.sh speech fixture"]
+    fn drafts_are_private_and_cancellation_isolated() -> Result<()> {
+        let path = std::env::var_os("FNTYPE_TEST_WAV").unwrap();
+        let data = Audio::read(std::path::Path::new(&path))?;
+        let mut model = GigaAm::load()?;
+        let cancel = AtomicBool::new(false);
+        let reference = model.transcribe(Audio::read(std::path::Path::new(&path))?, &cancel)?;
+        let mut live = Recording::new(&mut model, data.rate)?;
+        for part in data.samples.chunks(data.rate * 8 / 100) {
+            live.push(part, &cancel, true)?;
+        }
+        assert!(live.live.has_draft());
+        assert!(live.result.text.is_empty());
+        cancel.store(true, Relaxed);
+        assert!(live.finish(&cancel)?.text.is_empty());
+        cancel.store(false, Relaxed);
+        let mut silence = Recording::new(&mut model, data.rate)?;
+        silence.push(&vec![0.; data.rate * 4], &cancel, true)?;
+        assert!(silence.finish(&cancel)?.text.is_empty());
+        let mut again = Recording::new(&mut model, data.rate)?;
+        for part in data.samples.chunks(1547) {
+            again.push(part, &cancel, true)?;
+        }
+        assert_eq!(again.finish(&cancel)?.text, reference);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test.sh speech fixture"]
+    fn power_saving_waits_for_a_pause_or_stop() -> Result<()> {
+        let path = std::env::var_os("FNTYPE_TEST_WAV").unwrap();
+        let data = Audio::read(std::path::Path::new(&path))?;
+        let mut model = GigaAm::load()?;
+        let cancel = AtomicBool::new(false);
+        let mut live = Recording::new(&mut model, data.rate)?;
+        live.live.limit_to_pauses();
+        let mut continuous = data.samples.clone();
+        continuous.extend(vec![0.003; data.rate / 4]);
+        live.push(&continuous, &cancel, true)?;
+        assert!(!live.live.has_draft());
+        live.push(&vec![0.; data.rate], &cancel, true)?;
+        assert!(live.live.has_draft());
+        assert!(live.finish(&cancel)?.text.contains("голосового ввода"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test.sh speech fixture"]
+    fn long_pause_keeps_text_private_until_stop_and_cancel_discards_it() -> Result<()> {
+        let path = std::env::var_os("FNTYPE_TEST_WAV").unwrap();
+        let data = Audio::read(std::path::Path::new(&path))?;
+        let mut model = GigaAm::load()?;
+        let cancel = AtomicBool::new(false);
+        for abort in [false, true] {
+            let mut live = Recording::new(&mut model, data.rate)?;
+            live.push(&data.samples, &cancel, true)?;
+            live.push(&vec![0.; data.rate * 3], &cancel, true)?;
+            assert_eq!(live.result.text.matches("голосового ввода").count(), 1);
+            assert!(live.pcm.len() < 3 * RATE);
+            live.push(&data.samples, &cancel, true)?;
+            cancel.store(abort, Relaxed);
+            let result = live.finish(&cancel)?;
+            assert!(!result.incomplete);
+            if abort {
+                assert!(result.text.is_empty());
+            } else {
+                assert_eq!(result.text.matches("голосового ввода").count(), 2);
+                assert_eq!(result.text.matches("открытом окне").count(), 2);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn hour_of_audio_has_no_lost_or_repeated_samples() {
         let rate = 8000;
@@ -292,6 +509,7 @@ mod tests {
             }
             drop(tx);
             let request = Request {
+                pauses_only: false,
                 id: id as u64,
                 cancel: Arc::new(false.into()),
                 interrupted: Arc::new(false.into()),
@@ -317,6 +535,7 @@ mod tests {
         }
         drop(tx);
         let request = Request {
+            pauses_only: false,
             id: 1,
             cancel: Arc::new(false.into()),
             interrupted: Arc::new(true.into()),
@@ -348,6 +567,7 @@ mod tests {
         let rate = audio.rate;
         let (tx, packets) = mpsc::sync_channel(2);
         let request = Request {
+            pauses_only: false,
             id: 2,
             cancel: Arc::new(false.into()),
             interrupted: Arc::new(false.into()),

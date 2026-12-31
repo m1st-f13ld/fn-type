@@ -5,13 +5,13 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
+use crate::resample::Converter;
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{FftFixedInOut, Resampler};
 
 pub const RATE: usize = 16_000;
 
@@ -196,27 +196,12 @@ impl Audio {
         if self.rate == RATE || self.samples.is_empty() {
             return Ok(self.samples);
         }
-        let mut fft = FftFixedInOut::<f32>::new(self.rate, RATE, 2048, 1)?;
-        let len = (self.samples.len() * RATE + self.rate / 2) / self.rate;
-        let delay = fft.output_delay();
-        let step = fft.input_frames_next();
-        let mut out = fft.output_buffer_allocate(true);
-        let mut samples = Vec::with_capacity(len + delay + fft.output_frames_max());
-        let mut scratch = vec![0.; step];
-        // Pad the last block and drain the filter delay, including a trailing partial word.
-        for chunk in self.samples.chunks(step).chain(std::iter::once(&[][..])) {
-            let block = if chunk.len() == step {
-                chunk
-            } else {
-                scratch.fill(0.);
-                scratch[..chunk.len()].copy_from_slice(chunk);
-                &scratch
-            };
-            let (_, count) = fft.process_into_buffer(&[block], &mut out, None)?;
-            samples.extend_from_slice(&out[0][..count]);
+        let mut converter = Converter::new(self.rate)?;
+        let mut samples = Vec::with_capacity(self.samples.len() * RATE / self.rate);
+        for block in self.samples.chunks(self.rate) {
+            converter.push(block, &mut samples)?;
         }
-        samples.drain(..delay);
-        samples.truncate(len);
+        converter.finish(&mut samples)?;
         Ok(samples)
     }
 }

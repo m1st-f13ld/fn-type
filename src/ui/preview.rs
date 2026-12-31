@@ -90,6 +90,11 @@ pub fn render(mtm: MainThreadMarker, delegate: &AnyObject, dir: &Path) -> Result
         .map(|path| crate::audio::demo_levels(Path::new(&path)))
         .transpose()?;
     let mut hud = Hud::new(mtm);
+    // Capture the user's actual panel before rendering the two reference themes.
+    hud.reset();
+    hud.step(Transition::new(0., true, false), 1.);
+    hud.meter(0.);
+    save(&hud.surface, &dir.join("current-silent.png"))?;
     let light = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).context("Aqua")?;
     let dark =
         NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).context("Dark Aqua")?;

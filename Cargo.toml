@@ -1,7 +1,7 @@
 [package]
 name = "fntype"
 default-run = "fntype"
-version = "0.4.5"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.92"
 description = "Локальная диктовка по двойному Fn для macOS"
@@ -29,7 +29,6 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "coreml", "download-binaries", "tls-native"] }
 realfft = "3.5"
 rubato = "0.16.2"
 rtrb = "0.3"

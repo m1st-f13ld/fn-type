@@ -11,10 +11,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSSound,
-    NSWindowDelegate, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
-    NSWorkspaceWillSleepNotification,
+    NSAppearance, NSAppearanceNameAqua, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSButton, NSSound, NSWindowDelegate, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_av_foundation::AVAuthorizationStatus;
 use objc2_core_graphics::CGRequestListenEventAccess;
@@ -146,6 +146,11 @@ pub fn run(mode: Mode<'_>) -> Result<()> {
     autoreleasepool(|_| {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        if NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("PreferPearl")) {
+            let light = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+                .context("Не удалось включить светлую тему FnType")?;
+            app.setAppearance(Some(&light));
+        }
         let delegate: Retained<Delegate> = unsafe { objc2::msg_send![Delegate::alloc(mtm), init] };
         match mode {
             Mode::Preview(path) => {
@@ -309,13 +314,6 @@ impl App {
             self.alert();
         }
         if self.initial_poll || current != self.access {
-            // Give ASR a head start as soon as setup completes. The engine
-            // never opens the microphone here and evicts the model when idle.
-            if current.ready()
-                && let Ok(engine) = &self.engine
-            {
-                engine.prepare();
-            }
             status(if mic {
                 "microphone allowed"
             } else {
@@ -420,6 +418,7 @@ impl App {
     fn toggle(&mut self) {
         if let Some(live) = &mut self.active {
             if matches!(live.stage, Stage::Starting | Stage::Listening) {
+                status("stop requested");
                 live.session.stop();
                 live.stage = Stage::Processing;
                 live.since = Instant::now();
@@ -521,6 +520,7 @@ impl App {
                 self.warn("Запись прервана. Сохраняю доступный текст.");
             }
             Update::Finished(_, result) => {
+                status("recognition finished");
                 let live = self.active.take().unwrap();
                 match result {
                     Err(err) => {

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
 mkdir -p target dist
 scripts/models.sh
+scripts/mlx.sh
 cargo build --release --locked --bins -j "${CARGO_BUILD_JOBS:-2}"
 work="$(mktemp -d "$PWD/target/bundle.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -21,11 +22,15 @@ if test "$(target/release/fntype --version)" != "FnType $version"; then
     exit 1
 fi
 plutil -lint "$contents/Info.plist" assets/entitlements.plist
-mkdir -p "$resources/Models/gigaam-v4"
-for file in silero.onnx \
-            gigaam-v4/frontend.onnx gigaam-v4/step.onnx gigaam-v4/decoder.onnx \
-            gigaam-v4/joint.onnx gigaam-v4/pieces.txt; do
-    cp -c "models/$file" "$resources/Models/$file" || cp "models/$file" "$resources/Models/$file"
+mkdir -p "$resources/Models/gigaam-mlx" "$contents/Helpers" "$contents/Frameworks"
+install -m 755 target/mlx/Helpers/rnnt-mlx "$contents/Helpers/"
+install -m 755 target/mlx/Frameworks/*.dylib "$contents/Frameworks/"
+for file in models/gigaam-mlx/weights.safetensors target/mlx/mlx/lib/mlx.metallib; do
+    case "$file" in
+        *.metallib) dest="$resources/mlx.metallib" ;;
+        *) dest="$resources/Models/gigaam-mlx/weights.safetensors" ;;
+    esac
+    cp -c "$file" "$dest" || cp "$file" "$dest"
 done
 cp -R assets/licenses "$resources/Licenses"
 target/release/fntype --render-ui target/ui

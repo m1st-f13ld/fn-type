@@ -1,40 +1,30 @@
-//! Silero v6.2 at 16 kHz. Recurrent state is private to one audio block.
-use super::{Environment, RATE, Session, Tensor, TensorRef, session};
-use anyhow::{Result, ensure};
+//! Locate quiet gaps without loading a second model.
+use super::RATE;
 use std::ops::Range;
 
-const FRAME: usize = 512;
-const LOOKBACK: usize = 64;
-pub(super) struct Vad(Session);
+pub(super) const FRAME: usize = 512;
 
-impl Vad {
-    pub fn load(env: &Environment) -> Result<Self> {
-        Ok(Self(session(env, "silero.onnx", 1)?))
-    }
+pub(super) fn ranges(pcm: &[f32]) -> Vec<Range<usize>> {
+    let power: Vec<f32> = pcm
+        .chunks(FRAME)
+        .map(|frame| frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32)
+        .collect();
+    // Cap the threshold so a loud transient cannot mask quiet speech.
+    let threshold = (power.iter().copied().fold(0.0, f32::max) * 0.0001).clamp(1e-10, 1e-8);
+    let flags: Vec<_> = power.iter().map(|&v| v > threshold).collect();
+    regions(&flags, pcm.len())
+}
 
-    pub fn ranges(&mut self, pcm: &[f32]) -> Result<Vec<Range<usize>>> {
-        let mut input = [0f32; LOOKBACK + FRAME];
-        let mut state = Tensor::from_array(([2, 1, 128], vec![0f32; 256]))?;
-        let rate = Tensor::from_array(((), vec![RATE as i64]))?;
-        let mut voiced = Vec::new();
-        for samples in pcm.chunks(FRAME) {
-            input.copy_within(FRAME.., 0);
-            input[LOOKBACK..].fill(0.);
-            input[LOOKBACK..LOOKBACK + samples.len()].copy_from_slice(samples);
-            let frame = TensorRef::from_array_view(([1, input.len()], input.as_slice()))?;
-            let out = self
-                .0
-                .run(ort::inputs!["input"=>frame,"sr"=>&rate,"state"=>&state])?;
-            let probability = out[0].try_extract_tensor::<f32>()?.1[0];
-            ensure!(probability.is_finite(), "Ошибка детектора речи");
-            voiced.push(probability >= 0.38);
-            state
-                .try_extract_tensor_mut::<f32>()?
-                .1
-                .copy_from_slice(out[1].try_extract_tensor::<f32>()?.1);
-        }
-        Ok(regions(&voiced, pcm.len()))
-    }
+#[test]
+fn quiet_words_survive_a_loud_peak() {
+    let mut pcm = vec![0.; RATE * 5];
+    assert!(ranges(&pcm).is_empty());
+    pcm[..RATE].fill(0.0002);
+    pcm[4 * RATE..].fill(0.9);
+    let spans = ranges(&pcm);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].start, 0);
+    assert_eq!(spans[1].end, pcm.len());
 }
 
 fn regions(voiced: &[bool], len: usize) -> Vec<Range<usize>> {

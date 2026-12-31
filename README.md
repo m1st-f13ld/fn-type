@@ -6,19 +6,19 @@
 
 ![Pearl in light mode and Dusk in dark mode. Bars show recording and a wave of dots shows processing.](docs/panels.png)
 
-[Compare the panels with sound](docs/panel.mp4) · [Compare six speech models](docs/recognition.md)
+[Compare the panels with sound](docs/panel.mp4) · [Compare six speech models](docs/recognition.md) · [Streaming dictation benchmarks (in Russian)](docs/streaming.ru.md)
 
 ## Install
 
-FnType builds from source. You’ll need **macOS 14 or later**, Xcode Command Line Tools, Rust 1.92 or later with `rustfmt` and Clippy. Tested on Apple silicon with macOS 27.2.
+FnType builds from source. You’ll need **Apple silicon, macOS 15 or later**, Xcode Command Line Tools, Rust 1.92 or later with `rustfmt` and Clippy. Tested on Apple silicon with macOS 27.2.
 
 ```sh
-git clone https://github.com/mistfield/fn-type.git ~/Projects/fntype
+git clone https://github.com/m1st-f13ld/fn-type.git ~/Projects/fntype
 cd ~/Projects/fntype
 ./scripts/fntype setup
 ```
 
-The first build needs internet access for Rust dependencies, ONNX Runtime and about **241 MiB** of model files. Setup verifies the models, runs the tests and opens `~/Applications/FnType.app`. Dictation works offline.
+The first build needs internet access for Rust dependencies, the native Apple MLX libraries and **454 MiB** of model weights. Setup verifies the models, runs the tests and opens `~/Applications/FnType.app`. Dictation works offline.
 
 Setup creates a local signing certificate in your login keychain for future updates. macOS may ask you to allow `codesign` to use the key.
 
@@ -40,18 +40,20 @@ FnType’s setup window is in Russian.
 3. Double-tap **Fn** again. FnType adds one trailing space, copies the finished text and sends one ⌘V to the original field if focus is unchanged. Otherwise paste manually. **Esc** cancels recording or processing.
 4. Click the bottom-right button to close setup and try dictating in your editor.
 
+FnType starts a private draft while you speak. Pauses let it prepare a complete phrase in advance. Only the final text reaches the field, clipboard and history. **Esc** discards the entire dictation, including completed phrases.
+
 There is no duration limit or automatic stop on silence. FnType prevents idle display sleep during dictation. If the microphone disconnects, it sounds an alert and tries to copy the available text without pasting it. Explicit sleep, a session change or cancellation discards the current recording.
 
 ## Settings
 
 Reopen **FnType** from Spotlight or `~/Applications` for settings and history. It runs in the background without a menu bar icon.
 
-- The panel follows macOS appearance, even during dictation. Light mode uses **Pearl** and dark mode uses **Dusk** with a solid black background. The panel unfolds from a droplet. After processing, the dots converge and the panel folds back into a droplet. With Reduce Motion enabled, these transitions only change opacity.
+- By default the panel follows macOS appearance, even during dictation. To keep FnType light, run `defaults write dev.mist.FnType PreferPearl -bool true` and restart FnType. To follow macOS again, set the same preference to `false` and restart. Light mode uses **Pearl** and dark mode uses **Dusk** with a solid black background. The panel unfolds from a droplet. After processing, the dots converge and the panel folds back into a droplet. With Reduce Motion enabled, these transitions only change opacity.
 - Stopping without speech or pressing **Esc** closes the panel without a message and preserves the clipboard, selection and history. A warning icon indicates an error. Open **FnType** to see the details.
 - **Ready chime.** Use the button just below the test field to turn the chime on or off. Interruption warnings stay enabled.
 - **History.** FnType keeps up to 10 transcripts in memory. Use **‹** for older text and **›** for newer text. The button to the right of the arrows clears the history. The button below the arrows copies the selected transcript. Display sleep, a session change or quitting also clears the history. The clipboard keeps the last copied text.
 
-GigaAM v4 recognizes speech and Silero VAD locates speech segments. Audio is processed locally in chunks. FnType does not save recordings or history to disk. Secure input and detected password fields block dictation.
+GigaAM v4 RNN-T runs in FP16 on the Apple GPU using MLX 0.33.0 and a local energy threshold locates quiet gaps. Audio is processed locally in chunks. FnType does not save recordings or history to disk. Secure input and detected password fields block dictation.
 
 ## Troubleshooting
 
@@ -96,6 +98,20 @@ ln -s "$HOME/Projects/fntype/scripts/fntype" ~/.local/bin/fntype
 
 To uninstall, reopen FnType, click the bottom-left button to quit and move `~/Applications/FnType.app` to the Trash. The source folder and signing identity stay on your Mac.
 
+## Speech engine
+
+Version 0.6.1 includes the [GigaAM v4 MLX weights](https://huggingface.co/aystream/GigaAM-v4-e2e-rnnt-mlx). The signed app contains the Rust interface, a native C++ recognizer, the Metal shaders, and the weights. It runs independently of Python, other projects and network services.
+
+Before decoding each phrase, including live drafts, FnType checks for sustained voice patterns in the audio. This helps prevent key clicks, fan noise and the ready chime from producing stray words such as “Okay”. A second check looks for speech in steady background noise. The filter keeps the full original audio of accepted phrases and has no word blacklist. Quiet whispers can still be missed, and background voices can still trigger recognition.
+
+Rust handles the microphone, resampling, quiet gaps, mel features and text insertion. The recognizer receives at most 24 seconds of features at a time over a private pipe and returns token IDs. A cold model loads in parallel with microphone startup on the first dictation. FnType releases it after two minutes of inactivity. Launching the app alone leaves the model unloaded. The helper has no audio-input entitlement. The main executable keeps Hardened Runtime. The signed command-line helper uses standard local signing because the local certificate has no Apple Team ID for library validation.
+
+The Rust capture thread sends about 80 ms of sound at a time. One resampler runs for the whole session. During continuous speech the first draft starts after about 2.4 seconds. Updates become less frequent on long phrases to limit GPU work. A quiet ending can trigger an earlier draft. In Low Power Mode or under serious thermal pressure at the start of a recording, FnType skips periodic drafts and uses pauses, the segment limit and the final stop instead. This spends extra computation during speech to reduce the wait after stopping.
+
+The encoder uses the full current phrase. The MLX helper checks earlier tokens in batches against the new audio and resumes ordinary decoding at the first disagreement. A completed draft is reused directly only when its audio range is unchanged. Long pauses allow earlier phrases to be finalized privately. A failed draft triggers one attempt to restart the helper and finish without further drafts.
+
+The native model follows [gigaam-mlx](https://github.com/aystream/gigaam-mlx/tree/3cc96995b7e5d8b5e427933f35b089670567eef6). The token table in `assets/pieces.txt` lists the 1,024 pieces in ID order from `tokenizer.model` at the weights revision in `scripts/models.sh`. The earlier [recognition study](docs/recognition.md) measured the previous INT8 build.
+
 ## Development
 
 The app and the installer’s `quit-idle` helper are written in Rust. The helper stays in `target/release/` and checks for an active dictation panel before requesting a restart. Shell scripts download the models, build and sign the app, and run the tests.
@@ -114,6 +130,13 @@ say -v Samantha -o "$wav" --file-format=WAVE --data-format=LEI16@16000 "Please m
 
 This test uses a private pasteboard and sends no events to other apps.
 
+Compare whole-file recognition with real-time playback through the dictation worker. Both commands print the final transcript to stdout. Timings go to stderr and exclude model loading, WAV reading and insertion. For replay, the timer starts after the last packet is sent. Neither command uses the microphone or plays sound.
+
+```sh
+"$bin" --transcribe gigaam "$wav"
+"$bin" --replay gigaam "$wav"
+```
+
 </details>
 
 <details>
@@ -128,7 +151,7 @@ cd ~/Projects/fntype
 ./scripts/install.sh --built
 ```
 
-The build verifies SHA-256 hashes in `models/` and downloads missing models from Hugging Face and GitHub. Installation removes the temporary copy in `dist/`.
+The build downloads missing weights from Hugging Face and the MLX Metal SDK from PyPI. Both downloads are pinned and verified by SHA-256. Run `scripts/models.sh` and `scripts/mlx.sh` before using Cargo directly for dictation tests. Installation removes the temporary copy in `dist/`.
 
 </details>
 

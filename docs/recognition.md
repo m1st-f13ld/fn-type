@@ -4,6 +4,8 @@
 
 [**GigaAM v4**](https://huggingface.co/ai-sage/GigaAM-v4) made the fewest errors on these 192 Russian recordings. As of version 0.4 it is the only recognizer in FnType.
 
+FnType has used GigaAM v4 FP16 on Apple MLX since version 0.5. The figures below describe the earlier INT8 experiment.
+
 ## Results
 
 The test covered **1,716 reference words** in 15 minutes and 21 seconds of audio. A lower word error rate (WER) means fewer words were substituted, omitted or added.
@@ -52,6 +54,6 @@ FnType 0.4 processes audio in chunks without displaying drafts. Once 24 seconds 
 
 ## Benchmark archive
 
-Commit [`9888caa`](https://github.com/mistfield/fn-type/tree/9888caa5e8f0331864dcd297b5775d253bc6fdf4) preserves the [benchmark script](https://github.com/mistfield/fn-type/blob/9888caa5e8f0331864dcd297b5775d253bc6fdf4/scripts/bench_ru.py) and [run instructions](https://github.com/mistfield/fn-type/blob/9888caa5e8f0331864dcd297b5775d253bc6fdf4/docs/recognition.md#run-the-benchmark). Use that checkout for the experiment. The Whisper result came from a separate build of FnType 0.1.1.
+Commit [`9888caa`](https://github.com/m1st-f13ld/fn-type/tree/9888caa5e8f0331864dcd297b5775d253bc6fdf4) preserves the [benchmark script](https://github.com/m1st-f13ld/fn-type/blob/9888caa5e8f0331864dcd297b5775d253bc6fdf4/scripts/bench_ru.py) and [run instructions](https://github.com/m1st-f13ld/fn-type/blob/9888caa5e8f0331864dcd297b5775d253bc6fdf4/docs/recognition.md#run-the-benchmark). Use that checkout for the experiment. The Whisper result came from a separate build of FnType 0.1.1.
 
 For a quick check of the current recognizer, follow the [local test instructions](../README.md#development). The test uses synthetic speech and requires no benchmark datasets.

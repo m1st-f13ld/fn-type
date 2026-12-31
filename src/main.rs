@@ -6,6 +6,7 @@ mod gigaam;
 mod hotkey;
 mod input;
 mod permissions;
+mod resample;
 mod speech;
 mod ui;
 
@@ -18,7 +19,7 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     match args.next().as_deref().and_then(|s| s.to_str()) {
-        Some("--transcribe") => {
+        Some(cmd @ ("--transcribe" | "--replay")) => {
             ensure!(
                 args.next().as_deref() == Some(std::ffi::OsStr::new("gigaam")),
                 "Укажите gigaam"
@@ -28,10 +29,19 @@ fn main() -> Result<()> {
             let mut model = GigaAm::load()?;
             eprintln!("Загрузка модели за {:.2} с", start.elapsed().as_secs_f32());
             for path in args {
-                let start = Instant::now();
                 let audio = audio::Audio::read(Path::new(&path))?;
+                let start = Instant::now();
+                if cmd == "--replay" {
+                    let (text, wait) = engine::replay(&mut model, audio)?;
+                    eprintln!("После остановки {:.1} мс", wait.as_secs_f64() * 1000.);
+                    println!("{text}");
+                    continue;
+                }
                 let text = model.transcribe(audio, &AtomicBool::new(false))?;
-                eprintln!("Распознавание за {:.2} с", start.elapsed().as_secs_f32());
+                eprintln!(
+                    "Распознавание за {:.1} мс",
+                    start.elapsed().as_secs_f64() * 1000.
+                );
                 println!("{text}");
             }
             Ok(())
@@ -56,7 +66,7 @@ fn main() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "FnType — диктовка по двойному Fn\n  fntype\n  fntype --transcribe gigaam <файл.wav>…"
+                "FnType — диктовка по двойному Fn\n  fntype\n  fntype --transcribe gigaam <файл.wav>…\n  fntype --replay gigaam <файл.wav>…"
             );
             Ok(())
         }

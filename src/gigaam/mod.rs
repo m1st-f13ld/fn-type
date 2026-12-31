@@ -1,241 +1,303 @@
-//! GigaAM v4 E2E RNN-T with full context per utterance.
+//! GigaAM v4 E2E RNN-T. The dedicated MLX process owns the Metal context.
+//! Dropping the model on idle releases all model buffers and GPU caches.
 mod features;
 mod vad;
+mod voice;
 
 use anyhow::{Context, Result, ensure};
-use ort::{
-    environment::Environment,
-    ep::CPU,
-    session::{Session, SessionInputValue, builder::AutoDevicePolicy},
-    value::{DynValue, Tensor, TensorRef},
-};
 use std::{
+    env,
+    io::{Read, Write},
     ops::Range,
-    sync::LazyLock,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
-use vad::Vad;
 
 use crate::{
     audio::{Audio, RATE},
-    speech::{model_path, normalize, suspicious, vad_signal},
+    speech::{model_path, normalize, suspicious},
 };
-use features::{BANDS, Features};
+use features::Features;
 
-// ort permits a single environment for the process, even after every session
-// has been dropped. Only the model sessions should expire on idle or a switch.
-static ORT_ENV: LazyLock<ort::Result<Environment>> =
-    LazyLock::new(|| ort::init().with_telemetry(false).build());
-
-const BLANK: usize = 1024;
-const HIDDEN: usize = 320;
-const CHANNELS: usize = 768;
 const MAX_SEGMENT: usize = 24 * RATE;
+const BLANK: usize = 1024;
+const VOCABULARY: &str = include_str!("../../assets/pieces.txt");
+
+// These values are the top half of the native helper's packet header.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Pass {
+    File,
+    Draft,
+    Final,
+    Discard,
+}
 
 pub struct GigaAm {
     features: Features,
-    front: Session,
-    encoder: Session,
-    decoder: Session,
-    joint: Session,
+    voice: voice::Voice,
+    helper: Child,
     pieces: Vec<String>,
-    vad: Vad,
 }
 
-struct Stream {
-    front: Vec<DynValue>,
-    encoder: Vec<DynValue>,
-    predictor: [DynValue; 3],
-    text: String,
-}
-
-fn session(env: &Environment, name: &str, threads: usize) -> Result<Session> {
-    let path = model_path(name)?;
-    // On macOS ort otherwise adds Core ML even with CPU configured. Partitioning
-    // this dynamic INT8 graph costs more than running it entirely on CPU.
-    let options = || -> ort::Result<_> {
-        Session::builder(env)?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)?
-            .with_intra_threads(threads)?
-            .with_intra_op_spinning(false)?
-            .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
-            .map_err(Into::into)
-    };
-    options()?
-        .commit_from_file(path)
-        .with_context(|| format!("Ошибка загрузки модели ({name})"))
-}
-
-fn scalar(n: i64) -> ort::Result<DynValue> {
-    Ok(Tensor::from_array(([1], vec![n]))?.into_dyn())
-}
-
-fn empty_caches(session: &Session, offset: usize) -> Result<Vec<DynValue>> {
-    session
-        .inputs()
-        .iter()
-        .skip(offset)
-        .map(|input| {
-            let shape = input
-                .dtype()
-                .tensor_shape()
-                .context("Нет формы тензора GigaAM")?;
-            ensure!(
-                shape.iter().all(|&dim| dim > 0 && dim <= 1024),
-                "Неверная форма тензора GigaAM"
-            );
-            Ok(Tensor::from_array((shape.clone(), vec![0f32; shape.num_elements()]))?.into_dyn())
-        })
-        .collect()
-}
-
-// Both the frontend and the encoder return two values followed by the state
-// for the next call. Move the ONNX buffers without copying their contents.
-fn advance(
-    session: &mut Session,
-    frame: impl IntoIterator<Item = DynValue>,
-    caches: &mut Vec<DynValue>,
-) -> Result<(DynValue, DynValue)> {
-    let mut inputs: Vec<SessionInputValue<'_>> = frame.into_iter().map(Into::into).collect();
-    inputs.extend(caches.iter().map(SessionInputValue::from));
-    let mut result = session.run(inputs.as_slice())?.into_iter().map(|(_, v)| v);
-    let data = result.next().context("Нет сигнала GigaAM")?;
-    let len = result.next().context("Нет длины сигнала GigaAM")?;
-    *caches = result.collect();
-    Ok((data, len))
+impl Drop for GigaAm {
+    fn drop(&mut self) {
+        drop(self.helper.stdin.take());
+        let _ = self.helper.kill();
+        let _ = self.helper.wait();
+    }
 }
 
 impl GigaAm {
     pub fn load() -> Result<Self> {
-        let env = ORT_ENV
-            .as_ref()
-            .context("Не удалось запустить движок GigaAM")?;
-        let pieces: Vec<_> = std::fs::read_to_string(model_path("gigaam-v4/pieces.txt")?)?
-            .lines()
-            .map(|piece| piece.replace('▁', " "))
-            .collect();
+        let exe = env::current_exe()?;
+        let (helper, shaders) =
+            if let Some(dir) = exe.parent().filter(|d| d.ends_with("Contents/MacOS")) {
+                (
+                    dir.join("../Helpers/rnnt-mlx"),
+                    dir.join("../Resources/mlx.metallib"),
+                )
+            } else {
+                let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/mlx");
+                (
+                    sdk.join("Helpers/rnnt-mlx"),
+                    sdk.join("mlx/lib/mlx.metallib"),
+                )
+            };
+        let weights = model_path("gigaam-mlx/weights.safetensors")?;
+        let pieces: Vec<_> = VOCABULARY.lines().map(|p| p.replace('▁', " ")).collect();
         ensure!(pieces.len() == BLANK, "Неизвестный словарь GigaAM");
-        Ok(Self {
+        let helper = Command::new(helper)
+            .args([weights, shaders])
+            // A small, fixed environment for the signed helper. No app secrets
+            // or alternate dynamic library search paths are needed.
+            .env_clear()
+            .env("HOME", env::var_os("HOME").unwrap_or_default())
+            .env("TMPDIR", env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Не удалось запустить MLX. Проверьте сборку FnType")?;
+        let mut model = Self {
+            helper,
             features: Features::new(),
-            front: session(env, "gigaam-v4/frontend.onnx", 1)?,
-            encoder: session(env, "gigaam-v4/step.onnx", 2)?,
-            decoder: session(env, "gigaam-v4/decoder.onnx", 1)?,
-            joint: session(env, "gigaam-v4/joint.onnx", 1)?,
+            voice: voice::Voice::new(),
             pieces,
-            vad: Vad::load(env)?,
-        })
-    }
-
-    fn predict(
-        &mut self,
-        token: usize,
-        hidden: &DynValue,
-        cell: &DynValue,
-    ) -> Result<[DynValue; 3]> {
-        let label = Tensor::from_array(([1, 1], vec![token as i64]))?;
-        let mut output = self.decoder.run(ort::inputs![label, hidden, cell])?;
-        Ok([
-            output.remove("dec").context("Нет прогноза GigaAM")?,
-            output.remove("ho").context("Нет состояния GigaAM")?,
-            output.remove("co").context("Нет памяти GigaAM")?,
-        ])
-    }
-
-    fn stream(&mut self) -> Result<Stream> {
-        let zero = Tensor::from_array(([1, 1, HIDDEN], vec![0f32; HIDDEN]))?.into_dyn();
-        let mut encoder = vec![scalar(0)?, scalar(0)?]; // position, cache_valid
-        encoder.extend(empty_caches(&self.encoder, 5)?);
-        Ok(Stream {
-            front: empty_caches(&self.front, 2)?,
-            encoder,
-            predictor: self.predict(BLANK, &zero, &zero)?,
-            text: String::new(),
-        })
-    }
-
-    fn decode(&mut self, state: &mut Stream, pcm: &[f32], cancel: &AtomicBool) -> Result<()> {
-        let (mel, valid) = self.features.extract(pcm)?;
-        let features = Tensor::from_array(([1, BANDS, mel.len() / BANDS], mel))?.into_dyn();
-        let (features, count) = advance(
-            &mut self.front,
-            [features, scalar(valid as i64)?],
-            &mut state.front,
-        )?;
-        let (encoded, length) = advance(
-            &mut self.encoder,
-            [features, count, scalar(-1)?],
-            &mut state.encoder,
-        )?;
-        let (shape, data) = encoded.try_extract_tensor::<f32>()?;
-        let frames = *length
-            .try_extract_tensor::<i64>()?
-            .1
-            .first()
-            .context("Нет длины пакета GigaAM")? as usize;
-        let stride = data.len() / CHANNELS;
+        };
         ensure!(
-            shape.len() == 3 && shape[0] == 1 && shape[1] == CHANNELS as i64 && frames <= stride,
-            "Неверная форма выхода GigaAM"
+            model
+                .read_u32()
+                .context("Не удалось загрузить GigaAM в MLX")?
+                == 0,
+            "Неизвестная версия MLX"
         );
-        let mut column = [0f32; CHANNELS];
+        Ok(model)
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let mut bytes = [0; 4];
+        self.helper
+            .stdout
+            .as_mut()
+            .context("Нет ответа MLX")?
+            .read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn decode(&mut self, pcm: &[f32], pass: Pass) -> Result<String> {
+        // All paths, including reusable drafts, check the same audio span.
+        // An empty draft remains provisional until its boundaries stop changing.
+        if !self.voice.present(pcm)? {
+            return Ok(String::new());
+        }
+        self.decode_voice(pcm, pass)
+    }
+
+    fn decode_voice(&mut self, pcm: &[f32], pass: Pass) -> Result<String> {
+        let (features, frames) = self.features.extract(pcm)?;
+        ensure!((1..=2400).contains(&frames), "Неверная длина фразы");
+        // Single bounded request. MLX consumes only valid rows, with no tail padding.
+        let mut packet = Vec::with_capacity(4 + frames * features::BANDS * 4);
+        packet.extend_from_slice(&((pass as u32) << 16 | frames as u32).to_le_bytes());
+        let stride = frames.next_multiple_of(4);
         for t in 0..frames {
-            if cancel.load(Relaxed) {
-                break;
-            }
-            for (c, value) in column.iter_mut().enumerate() {
-                *value = data[c * stride + t];
-            }
-            // A blank advances the acoustic frame, never the recurrent state.
-            for _ in 0..10 {
-                let [pred, hidden, cell] = &state.predictor;
-                let frame = TensorRef::from_array_view(([1, CHANNELS, 1], column.as_slice()))?;
-                let prediction = TensorRef::from_array_view((
-                    [1, HIDDEN, 1],
-                    pred.try_extract_tensor::<f32>()?.1,
-                ))?;
-                let logits = self.joint.run(ort::inputs![frame, prediction])?;
-                let (_, values) = logits[0].try_extract_tensor::<f32>()?;
-                ensure!(values.len() == BLANK + 1, "Неизвестная модель GigaAM");
-                let mut token = 0;
-                for i in 1..values.len() {
-                    if values[i] > values[token] {
-                        token = i;
-                    }
-                }
-                if token == BLANK {
-                    break;
-                }
-                drop(logits);
-                if token != 0 {
-                    state.text.push_str(&self.pieces[token]);
-                }
-                state.predictor = self.predict(token, hidden, cell)?;
+            for band in 0..features::BANDS {
+                packet.extend_from_slice(&features[band * stride + t].to_le_bytes());
             }
         }
-        Ok(())
+        self.helper
+            .stdin
+            .as_mut()
+            .context("Нет входа MLX")?
+            .write_all(&packet)?;
+        let count = self.read_u32()? as usize;
+        ensure!(
+            count <= frames.div_ceil(4) * 10,
+            "Неверное число токенов MLX"
+        );
+        let mut text = String::new();
+        for _ in 0..count {
+            let id = self.read_u32()? as usize;
+            if id != 0 {
+                text.push_str(self.pieces.get(id).context("Неизвестный токен GigaAM")?);
+            }
+        }
+        Ok(text)
     }
 
     pub fn transcribe(&mut self, audio: Audio, cancel: &AtomicBool) -> Result<String> {
         let pcm = audio.at_16k()?;
+        self.recognize(&pcm, cancel, Pass::File)
+    }
+
+    fn recognize(&mut self, pcm: &[f32], cancel: &AtomicBool, pass: Pass) -> Result<String> {
         if pcm.len() < RATE / 10 || cancel.load(Relaxed) {
             return Ok(String::new());
         }
-        let speech = self.vad.ranges(&vad_signal(&pcm))?;
+        let speech = vad::ranges(pcm);
         let mut text = String::new();
-        for range in utterances(&pcm, &speech) {
+        for range in utterances(pcm, &speech) {
             if cancel.load(Relaxed) {
                 return Ok(String::new());
             }
-            let mut part = self.stream()?;
-            self.decode(&mut part, &pcm[range.clone()], cancel)?;
+            let part = self.decode(&pcm[range.clone()], pass)?;
+            if cancel.load(Relaxed) {
+                return Ok(String::new());
+            }
             ensure!(
-                !suspicious(&part.text, range.len()),
+                !suspicious(&part, range.len()),
                 "Не удалось надёжно распознать речь"
             );
             text.push(' ');
-            text.push_str(&part.text);
+            text.push_str(&part);
         }
         Ok(normalize(&text))
+    }
+}
+
+/// A draft is private to one recording. No intermediate result is ever
+/// posted to AppKit, the clipboard or history.
+pub struct Live<'a> {
+    model: &'a mut GigaAm,
+    last: Option<(Range<usize>, String)>,
+    next: Option<usize>,
+    dirty: bool,
+    disabled: bool,
+}
+const INTERVAL: usize = RATE * 24 / 10;
+
+impl<'a> Live<'a> {
+    pub fn new(model: &'a mut GigaAm) -> Self {
+        Self {
+            model,
+            last: None,
+            next: Some(INTERVAL),
+            dirty: false,
+            disabled: false,
+        }
+    }
+
+    pub fn limit_to_pauses(&mut self) {
+        self.next = None;
+    }
+
+    /// Return a safe cut when the same pause rule used at stop has
+    /// separated the first utterance. Only the caller owns the PCM.
+    pub fn revise(&mut self, pcm: &[f32]) -> Result<Option<usize>> {
+        if self.disabled {
+            return Ok(None);
+        }
+        let due = self.next.is_some_and(|due| pcm.len() >= due);
+        if !due
+            && (pcm.len() < RATE / 2
+                || pcm[pcm.len() - RATE / 5..]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    > (RATE / 5) as f32 * 1e-8)
+        {
+            return Ok(None);
+        }
+        let spans = utterances(pcm, &vad::ranges(pcm));
+        if due {
+            // Re-encoding long, unbroken speech is more expensive.
+            self.next = Some(
+                pcm.len()
+                    + if pcm.len() >= 10 * RATE {
+                        2 * INTERVAL
+                    } else {
+                        INTERVAL
+                    },
+            );
+        }
+        let Some(span) = spans.first() else {
+            return Ok(None);
+        };
+        // Leave at least 240 ms of context and three VAD frames for
+        // the next word. Preserve the frame grid when draining the PCM.
+        if spans.len() > 1 || pcm.len() > span.end + RATE * 24 / 10 {
+            return Ok(Some((span.end + RATE) / vad::FRAME * vad::FRAME));
+        }
+        if (!due && span.end == pcm.len())
+            || self.last.as_ref().is_some_and(|(prev, _)| prev == span)
+        {
+            return Ok(None);
+        }
+        self.dirty = true;
+        match self.model.decode(&pcm[span.clone()], Pass::Draft) {
+            Ok(text) => self.last = Some((span.clone(), text)),
+            Err(_) => {
+                // Recover once without speculative work. The complete
+                // recording is still available to the normal decoder.
+                self.last = None;
+                self.disabled = true;
+                self.dirty = false;
+                *self.model = GigaAm::load()?;
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub fn has_draft(&self) -> bool {
+        self.last.as_ref().is_some_and(|(_, s)| !s.is_empty())
+    }
+
+    pub fn finish(&mut self, pcm: &[f32], cancel: &AtomicBool) -> Result<String> {
+        self.next = self.next.map(|_| INTERVAL);
+        if let Some((range, text)) = self.last.take() {
+            // The buffer only grows. An unchanged span after a pause has
+            // exactly the same samples, including VAD padding.
+            if utterances(pcm, &vad::ranges(pcm)) == [range.clone()]
+                && !suspicious(&text, range.len())
+            {
+                self.discard()?;
+                return Ok(normalize(&text));
+            }
+        }
+        let result = self.model.recognize(pcm, cancel, Pass::Final);
+        self.discard()?;
+        result
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.dirty) {
+            self.model
+                .helper
+                .stdin
+                .as_mut()
+                .context("Нет входа MLX")?
+                .write_all(&((Pass::Discard as u32) << 16).to_le_bytes())?;
+            ensure!(self.model.read_u32()? == 0, "Ошибка очистки MLX");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        let _ = self.discard();
     }
 }
 
@@ -276,6 +338,62 @@ fn utterances(pcm: &[f32], speech: &[Range<usize>]) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocabulary_matches_the_rnnt_output() {
+        let tokens: Vec<_> = VOCABULARY.lines().collect();
+        assert_eq!(tokens.len(), BLANK);
+        assert!(tokens.iter().any(|t| t.starts_with('▁')));
+    }
+
+    #[test]
+    #[ignore = "requires local MLX and the GigaAM weights"]
+    fn failed_helper_cannot_produce_a_transcript() -> Result<()> {
+        let mut model = GigaAm::load()?;
+        model.helper.kill()?;
+        model.helper.wait()?;
+        assert!(model.decode_voice(&vec![0.; RATE], Pass::File).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test.sh speech fixture"]
+    fn noise_draft_stays_empty_and_later_speech_is_retained() -> Result<()> {
+        let path = env::var_os("FNTYPE_TEST_WAV").unwrap();
+        let speech = Audio::read(std::path::Path::new(&path))?.at_16k()?;
+        let mut model = GigaAm::load()?;
+        let cancel = AtomicBool::new(false);
+        let mut samples: Vec<f32> = (0..INTERVAL)
+            .map(|i| 0.001 * (std::f32::consts::TAU * 110. * i as f32 / RATE as f32).sin())
+            .collect();
+        assert!(!vad::ranges(&samples).is_empty());
+        assert!(model.recognize(&samples, &cancel, Pass::File)?.is_empty());
+        let mut live = Live::new(&mut model);
+        live.revise(&samples)?;
+        assert!(live.last.as_ref().is_some_and(|(_, text)| text.is_empty()));
+        assert!(live.finish(&samples, &cancel)?.is_empty());
+        live.revise(&samples)?;
+        samples.extend(speech);
+        assert!(live.finish(&samples, &cancel)?.contains("голосового ввода"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test.sh speech fixture"]
+    fn broken_draft_falls_back_to_the_complete_audio() -> Result<()> {
+        let path = env::var_os("FNTYPE_TEST_WAV").unwrap();
+        let pcm = Audio::read(std::path::Path::new(&path))?.at_16k()?;
+        let mut model = GigaAm::load()?;
+        let cancel = AtomicBool::new(false);
+        let reference = model.recognize(&pcm, &cancel, Pass::File)?;
+        model.helper.kill()?;
+        model.helper.wait()?;
+        let mut live = Live::new(&mut model);
+        live.revise(&pcm[..INTERVAL])?;
+        assert!(live.disabled);
+        assert_eq!(live.finish(&pcm, &cancel)?, reference);
+        Ok(())
+    }
 
     #[test]
     fn long_notes_use_pauses_or_quiet_splits_without_overlapping() {

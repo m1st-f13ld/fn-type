@@ -78,6 +78,13 @@ case "${1:-}" in
             identity=${FNTYPE_SIGN_ID:--}
             set --
         fi
+        # Local signing identities have no Apple Team ID. Isolate the SDK in
+        # its own signed command-line program without app entitlements. The
+        # microphone and input APIs stay in the hardened Rust executable.
+        for binary in "$app"/Contents/Frameworks/*.dylib; do
+            codesign "$@" --force --sign "$identity" --timestamp=none --options runtime "$binary"
+        done
+        codesign "$@" --force --sign "$identity" --timestamp=none "$app/Contents/Helpers/rnnt-mlx"
         codesign "$@" --force --sign "$identity" --timestamp=none --options runtime \
             --entitlements assets/entitlements.plist "$app"
         codesign --verify --deep --strict --verbose=2 "$app"

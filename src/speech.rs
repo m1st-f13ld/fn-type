@@ -1,7 +1,7 @@
 //! Local model paths and transcript validation.
 use crate::audio::RATE;
 use anyhow::{Result, bail};
-use std::{borrow::Cow, env, path::PathBuf};
+use std::{env, path::PathBuf};
 
 pub(crate) fn model_path(name: &str) -> Result<PathBuf> {
     if let Some(dir) = env::var_os("FNTYPE_MODEL_DIR") {
@@ -18,18 +18,6 @@ pub(crate) fn model_path(name: &str) -> Result<PathBuf> {
         return Ok(project);
     }
     bail!("Модель {name} не найдена. Запустите scripts/models.sh")
-}
-
-/// Silero can miss entire words on a low-gain input. Give only the detector
-/// bounded gain. The ASR model still gets the original waveform.
-pub(crate) fn vad_signal(samples: &[f32]) -> Cow<'_, [f32]> {
-    let peak = samples.iter().fold(0f32, |p, x| p.max(x.abs()));
-    if (0.00025..0.1).contains(&peak) {
-        let gain = (0.1 / peak).min(20.);
-        Cow::Owned(samples.iter().map(|x| x * gain).collect())
-    } else {
-        Cow::Borrowed(samples)
-    }
 }
 
 /// Reject pathological loops, including fragments repeated without spaces.

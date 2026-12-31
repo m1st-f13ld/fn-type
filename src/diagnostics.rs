@@ -12,6 +12,6 @@ pub fn status(message: &'static str) {
     if let Some(start) = enabled
         && start.elapsed() < Duration::from_secs(300)
     {
-        eprintln!("FnType +{:.2}s {message}", start.elapsed().as_secs_f64());
+        eprintln!("FnType +{:.3}s {message}", start.elapsed().as_secs_f64());
     }
 }
